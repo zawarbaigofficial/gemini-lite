@@ -19,10 +19,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Install Rust & Android targets
+      - name: Install Rust & ARM64 Android target
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-android
+          targets: aarch64-linux-android
 
       - name: Cache Rust build & Cargo
         uses: Swatinem/rust-cache@v2
@@ -45,7 +45,7 @@ jobs:
 
       - name: Build Android APK (API 29 / Android 10)
         working-directory: src-tauri
-        run: cargo tauri android build --apk --target aarch64 armv7
+        run: cargo tauri android build --apk --target aarch64
 
       - name: Upload built APK artifact
         uses: actions/upload-artifact@v4
