@@ -24,23 +24,31 @@ jobs:
         with:
           targets: aarch64-linux-android
 
-      - name: Cache Rust build & Cargo
+      - name: Cache Cargo & Rust build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
 
       - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2.0.0"
+        run: cargo install tauri-cli --version "^2.0.0" --locked
 
-      - name: Configure Android NDK path
+      - name: Configure Android SDK & NDK paths
         run: |
-          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
-          echo "NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          ANDROID_SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_DIR=$(ls -d "$ANDROID_SDK_ROOT/ndk/"* 2>/dev/null | sort -V | tail -n 1)
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+          if [ -n "$NDK_DIR" ]; then
+            echo "NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+            echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          fi
 
-      - name: Generate icons & init Android project
+      - name: Generate icons & initialize Android project
         working-directory: src-tauri
         run: |
-          cargo tauri icon icons/icon.png
+          if [ -f "icons/icon.png" ]; then
+            cargo tauri icon icons/icon.png
+          fi
           cargo tauri android init
 
       - name: Build Android APK (API 29 / Android 10)
@@ -48,9 +56,9 @@ jobs:
         run: cargo tauri android build --apk --target aarch64
 
       - name: Upload built APK artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: gemini-lite-android10-apk
-          path: |
-            src-tauri/gen/android/app/build/outputs/apk/**/*.apk
-            !src-tauri/gen/android/app/build/outputs/apk/**/*-unsigned.apk
+          if-no-files-found: warn
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
