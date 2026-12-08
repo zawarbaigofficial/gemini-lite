@@ -59,13 +59,32 @@ jobs:
             echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           fi
 
-      - name: Generate icons & initialize Android project
+      - name: Initialize Android project
         working-directory: src-tauri
         run: |
-          if [ -f "icons/icon.png" ]; then
-            cargo tauri icon icons/icon.png
-          fi
+          set -euo pipefail
           cargo tauri android init
+
+      - name: Apply app icon to the Android project
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          # `tauri icon` only writes the Android launcher mipmaps when the generated
+          # Android project already exists, so it MUST run after `android init`.
+          # Running it first leaves gen/android with Tauri's default icon.
+          if [ ! -f "icons/icon.png" ]; then
+            echo "icons/icon.png is missing; add the source icon to the repository." >&2
+            exit 1
+          fi
+          cargo tauri icon icons/icon.png
+
+          RES="gen/android/app/src/main/res"
+          if [ ! -f "$RES/mipmap-xxxhdpi/ic_launcher.png" ]; then
+            echo "Launcher icons were not written to $RES" >&2
+            exit 1
+          fi
+          echo "Launcher icons now in place:"
+          ls -l "$RES"/mipmap-*/ic_launcher*.png
 
       - name: Generate release keystore
         id: keystore
