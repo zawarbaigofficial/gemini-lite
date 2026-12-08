@@ -1,12 +1,17 @@
-name: Build Installable Android 10 APK
+name: Build & Sign Release Android APK
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
 
+env:
+  # Size-optimized for release (kept in sync with [profile.release] in src-tauri/Cargo.toml):
+  # opt-level = "z", lto = true, strip = true, panic = "abort".
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build-android-apk:
+  build-android-release-apk:
     runs-on: ubuntu-latest
 
     steps:
@@ -34,13 +39,24 @@ jobs:
 
       - name: Configure Android SDK & NDK paths
         run: |
-          ANDROID_SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          NDK_DIR=$(ls -d "$ANDROID_SDK_ROOT/ndk/"* 2>/dev/null | sort -V | tail -n 1)
-          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+          set -euo pipefail
+          ANDROID_SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          # Highest stable NDK only; skip preview/beta/rc directories.
+          NDK_DIR=$(ls -d "$ANDROID_SDK_ROOT/ndk/"* 2>/dev/null \
+            | grep -Ev 'preview|beta|rc' | sort -V | tail -n 1 || true)
+          if [ -z "$NDK_DIR" ]; then
+            "$SDKMANAGER" --install "ndk;27.0.12077973" >/dev/null 2>&1 || true
+            NDK_DIR=$(ls -d "$ANDROID_SDK_ROOT/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$(ls -A "$ANDROID_SDK_ROOT/build-tools" 2>/dev/null)" ]; then
+            "$SDKMANAGER" --install "build-tools;35.0.0" >/dev/null 2>&1 || true
+          fi
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
           if [ -n "$NDK_DIR" ]; then
-            echo "NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
-            echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+            echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           fi
 
       - name: Generate icons & initialize Android project
@@ -51,14 +67,110 @@ jobs:
           fi
           cargo tauri android init
 
-      - name: Build Signed Debug APK (API 29 / Android 10+)
-        working-directory: src-tauri
-        run: cargo tauri android build --apk --debug --target aarch64
+      - name: Generate release keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          KS_DIR="$RUNNER_TEMP/keystore"
+          KS_FILE="$KS_DIR/release.keystore"
+          mkdir -p "$KS_DIR"
+          ALIAS="${KEY_ALIAS:-gemini-lite}"
 
-      - name: Upload installable APK artifact
-        if: always()
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "Restoring the release keystore from repository secrets."
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
+            PASS="${KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD is required with ANDROID_KEYSTORE_BASE64}"
+          else
+            echo "Generating a fresh release keystore on the runner."
+            PASS="$(openssl rand -hex 16)"
+            # PKCS12 + RSA 2048/SHA-256 is accepted by Android 10 (API 29) and Android 16 (API 36).
+            keytool -genkeypair \
+              -keystore "$KS_FILE" \
+              -storetype PKCS12 \
+              -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PASS" -keypass "$PASS" \
+              -dname "CN=Gemini Lite, OU=Release, O=Gemini Lite, L=Local, ST=Local, C=US"
+          fi
+
+          echo "::add-mask::$PASS"
+          {
+            echo "path=$KS_FILE"
+            echo "alias=$ALIAS"
+            echo "password=$PASS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build release APK (aarch64, no debug)
+        working-directory: src-tauri
+        run: cargo tauri android build --apk --target aarch64
+
+      - name: Align & sign release APK with apksigner
+        id: sign
+        env:
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          KEY_ALIAS: ${{ steps.keystore.outputs.alias }}
+          KEY_PASSWORD: ${{ steps.keystore.outputs.password }}
+        run: |
+          set -euo pipefail
+          APK_DIR="src-tauri/gen/android/app/build/outputs/apk"
+          # Release (non-debug) output produced by `cargo tauri android build`.
+          UNSIGNED=$(find "$APK_DIR" -type f -name "*aarch64*release*.apk" ! -name "*debug*" | sort | head -n 1 || true)
+          if [ -z "$UNSIGNED" ]; then
+            UNSIGNED=$(find "$APK_DIR" -type f -name "*release*.apk" ! -name "*debug*" ! -name "*-signed.apk" | sort | head -n 1 || true)
+          fi
+          if [ -z "$UNSIGNED" ]; then
+            echo "No release APK found. Available outputs:"
+            find "$APK_DIR" -type f -name "*.apk" || true
+            exit 1
+          fi
+          echo "Unsigned release APK: $UNSIGNED"
+
+          BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* 2>/dev/null | grep -Ev 'preview|rc' | sort -V | tail -n 1 || true)
+          if [ -z "$BUILD_TOOLS" ] || [ ! -x "$BUILD_TOOLS/apksigner" ]; then
+            echo "No usable Android build-tools (apksigner) found under ${ANDROID_HOME}/build-tools"
+            exit 1
+          fi
+          echo "Using Android build-tools: $BUILD_TOOLS"
+
+          mkdir -p dist
+          ALIGNED="$RUNNER_TEMP/app-aligned.apk"
+          SIGNED="dist/gemini-lite-aarch64-release-signed.apk"
+
+          # zipalign must run before signing so the signature covers aligned bytes.
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KEY_PASSWORD" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            --min-sdk-version 29 \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$SIGNED" \
+            "$ALIGNED"
+
+          # Fails the job if the signature is not valid for Android 10+.
+          "$BUILD_TOOLS/apksigner" verify --min-sdk-version 29 --print-certs "$SIGNED"
+          "$BUILD_TOOLS/zipalign" -c -p 4 "$SIGNED"
+
+          echo "apk=$SIGNED" >> "$GITHUB_OUTPUT"
+
+      - name: Report APK sizes
+        run: |
+          set -euo pipefail
+          ls -lh dist/*.apk
+          SIZE=$(stat -c%s dist/gemini-lite-aarch64-release-signed.apk)
+          echo "Signed release APK: $((SIZE / 1024 / 1024)) MiB ($SIZE bytes)"
+          echo "### Signed release APK: $((SIZE / 1024 / 1024)) MiB" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload signed release APK
         uses: actions/upload-artifact@v4
         with:
-          name: gemini-lite-android10-apk
-          if-no-files-found: warn
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*debug*.apk
+          name: gemini-lite-android-release-signed-apk
+          if-no-files-found: error
+          path: dist/gemini-lite-aarch64-release-signed.apk
