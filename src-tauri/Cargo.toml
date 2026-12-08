@@ -1,0 +1,31 @@
+[package]
+name = "gemini-lite"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "gemini_lite_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+tauri = { version = "2", features = [] }
+url = "2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "z"
+strip = true
+```[cite: 4]
+
+Save this over `Documents\gemini-lite\src-tauri\Cargo.toml`. To verify the change, open the file in Notepad and confirm `[build-dependencies]` appears with `tauri-build = { version = "2", features = [] }` before running `cargo check` in your terminal[cite: 4].
+
+<ElicitationsGroup message="If you hit any build errors after updating Cargo.toml:">
+  <Elicitation label="cargo check fails" query="cargo check returned an error after I updated Cargo.toml. What does it mean?"/>
+  <Elicitation label="Android SDK missing" query="Tauri says ANDROID_HOME or NDK_HOME is not set. How do I configure it?"/>
+  <Elicitation label="Show lib.rs and main.rs" query="Can you show me the exact code for lib.rs and main.rs together?"/>
+</ElicitationsGroup>
