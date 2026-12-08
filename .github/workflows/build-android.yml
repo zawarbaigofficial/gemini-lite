@@ -1,4 +1,4 @@
-name: Build Android 10 APK
+name: Build Installable Android 10 APK
 
 on:
   push:
@@ -51,14 +51,14 @@ jobs:
           fi
           cargo tauri android init
 
-      - name: Build Android APK (API 29 / Android 10)
+      - name: Build Signed Debug APK (API 29 / Android 10+)
         working-directory: src-tauri
-        run: cargo tauri android build --apk --target aarch64
+        run: cargo tauri android build --apk --debug --target aarch64
 
-      - name: Upload built APK artifact
+      - name: Upload installable APK artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: gemini-lite-android10-apk
           if-no-files-found: warn
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*debug*.apk
