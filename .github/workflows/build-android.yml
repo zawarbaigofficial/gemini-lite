@@ -24,10 +24,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Install Rust & ARM64 Android target
+      - name: Install Rust & Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 
       - name: Cache Cargo & Rust build
         uses: Swatinem/rust-cache@v2
@@ -123,11 +123,11 @@ jobs:
             echo "password=$PASS"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build release APK (aarch64, no debug)
+      - name: Build release APKs (all ABIs, split per ABI)
         working-directory: src-tauri
-        run: cargo tauri android build --apk --target aarch64
+        run: cargo tauri android build --apk --split-per-abi
 
-      - name: Align & sign release APK with apksigner
+      - name: Align & sign release APKs with apksigner
         id: sign
         env:
           KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
@@ -137,16 +137,12 @@ jobs:
           set -euo pipefail
           APK_DIR="src-tauri/gen/android/app/build/outputs/apk"
           # Release (non-debug) output produced by `cargo tauri android build`.
-          UNSIGNED=$(find "$APK_DIR" -type f -name "*aarch64*release*.apk" ! -name "*debug*" | sort | head -n 1 || true)
-          if [ -z "$UNSIGNED" ]; then
-            UNSIGNED=$(find "$APK_DIR" -type f -name "*release*.apk" ! -name "*debug*" ! -name "*-signed.apk" | sort | head -n 1 || true)
-          fi
-          if [ -z "$UNSIGNED" ]; then
+          mapfile -t UNSIGNED < <(find "$APK_DIR" -type f -name "*release*.apk" ! -name "*debug*" ! -name "*-signed.apk" | sort)
+          if [ "${#UNSIGNED[@]}" -eq 0 ]; then
             echo "No release APK found. Available outputs:"
             find "$APK_DIR" -type f -name "*.apk" || true
             exit 1
           fi
-          echo "Unsigned release APK: $UNSIGNED"
 
           BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* 2>/dev/null | grep -Ev 'preview|rc' | sort -V | tail -n 1 || true)
           if [ -z "$BUILD_TOOLS" ] || [ ! -x "$BUILD_TOOLS/apksigner" ]; then
@@ -156,40 +152,62 @@ jobs:
           echo "Using Android build-tools: $BUILD_TOOLS"
 
           mkdir -p dist
-          ALIGNED="$RUNNER_TEMP/app-aligned.apk"
-          SIGNED="dist/gemini-lite-aarch64-release-signed.apk"
+          SIGNED_LIST=""
+          for UNSIGNED in "${UNSIGNED[@]}"; do
+            echo "Unsigned release APK: $UNSIGNED"
+            # ABI short name is the directory above `release/` (arm64, arm, x86, x86_64, universal).
+            ABI=$(basename "$(dirname "$(dirname "$UNSIGNED")")")
+            ALIGNED="$RUNNER_TEMP/app-${ABI}-aligned.apk"
+            SIGNED="dist/gemini-lite-${ABI}-release-signed.apk"
 
-          # zipalign must run before signing so the signature covers aligned bytes.
-          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED" "$ALIGNED"
-          "$BUILD_TOOLS/apksigner" sign \
-            --ks "$KEYSTORE_PATH" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass "pass:$KEY_PASSWORD" \
-            --key-pass "pass:$KEY_PASSWORD" \
-            --min-sdk-version 29 \
-            --v1-signing-enabled false \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            --out "$SIGNED" \
-            "$ALIGNED"
+            # zipalign must run before signing so the signature covers aligned bytes.
+            "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED" "$ALIGNED"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEY_PASSWORD" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --min-sdk-version 29 \
+              --v1-signing-enabled false \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$SIGNED" \
+              "$ALIGNED"
 
-          # Fails the job if the signature is not valid for Android 10+.
-          "$BUILD_TOOLS/apksigner" verify --min-sdk-version 29 --print-certs "$SIGNED"
-          "$BUILD_TOOLS/zipalign" -c -p 4 "$SIGNED"
+            # Fails the job if the signature is not valid for Android 10+.
+            "$BUILD_TOOLS/apksigner" verify --min-sdk-version 29 --print-certs "$SIGNED"
+            "$BUILD_TOOLS/zipalign" -c -p 4 "$SIGNED"
+            SIGNED_LIST="$SIGNED_LIST $SIGNED"
+          done
 
-          echo "apk=$SIGNED" >> "$GITHUB_OUTPUT"
+          echo "signed_apks=$SIGNED_LIST" >> "$GITHUB_OUTPUT"
+
+      - name: Create zip with all ABI APKs
+        run: |
+          set -euo pipefail
+          command -v zip >/dev/null 2>&1 || sudo apt-get install -y zip
+          cd dist
+          zip -j gemini-lite-android-release-signed-apks.zip gemini-lite-*-release-signed.apk
+          ls -lh
+          cd ..
 
       - name: Report APK sizes
         run: |
           set -euo pipefail
-          ls -lh dist/*.apk
-          SIZE=$(stat -c%s dist/gemini-lite-aarch64-release-signed.apk)
-          echo "Signed release APK: $((SIZE / 1024 / 1024)) MiB ($SIZE bytes)"
-          echo "### Signed release APK: $((SIZE / 1024 / 1024)) MiB" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh dist/*.apk dist/*.zip
+          echo "### Signed release APKs" >> "$GITHUB_STEP_SUMMARY"
+          for f in dist/gemini-lite-*-release-signed.apk; do
+            SIZE=$(stat -c%s "$f")
+            echo "- $(basename "$f"): $((SIZE / 1024 / 1024)) MiB ($SIZE bytes)" >> "$GITHUB_STEP_SUMMARY"
+          done
+          ZSIZE=$(stat -c%s dist/gemini-lite-android-release-signed-apks.zip)
+          echo "### Signed APKs zip: $((ZSIZE / 1024 / 1024)) MiB ($ZSIZE bytes)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload signed release APK
+      - name: Upload signed release APKs (zip + per-ABI)
         uses: actions/upload-artifact@v4
         with:
-          name: gemini-lite-android-release-signed-apk
+          name: gemini-lite-android-release-signed-apks
           if-no-files-found: error
-          path: dist/gemini-lite-aarch64-release-signed.apk
+          path: |
+            dist/gemini-lite-android-release-signed-apks.zip
+            dist/gemini-lite-*-release-signed.apk
