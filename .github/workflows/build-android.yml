@@ -65,6 +65,31 @@ jobs:
           set -euo pipefail
           cargo tauri android init
 
+      - name: Harden Android manifest for background use
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          MANIFEST="gen/android/app/src/main/AndroidManifest.xml"
+          python3 - "$MANIFEST" <<'PY'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p).read()
+          def patch_activity(m):
+              attrs = m.group(1)
+              if 'android:configChanges=' not in attrs:
+                  attrs += ' android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode|fontScale"'
+              if 'android:launchMode=' not in attrs:
+                  attrs += ' android:launchMode="singleTop"'
+              if 'android:alwaysRetainTaskState=' not in attrs:
+                  attrs += ' android:alwaysRetainTaskState="true"'
+              return '<activity' + attrs + '>'
+          s = re.sub(r'<activity\b([^>]*)>', patch_activity, s, count=1)
+          open(p, 'w').write(s)
+          print('Manifest patched.')
+          PY
+          grep -o 'android:configChanges="[^"]*"' "$MANIFEST" || true
+          grep -o 'android:launchMode="[^"]*"' "$MANIFEST" || true
+
       - name: Apply app icon to the Android project
         working-directory: src-tauri
         run: |
@@ -82,6 +107,12 @@ jobs:
           if [ ! -f "$RES/mipmap-xxxhdpi/ic_launcher.png" ]; then
             echo "Launcher icons were not written to $RES" >&2
             exit 1
+          fi
+          # Use a black adaptive-icon background to match the icon (avoids a white box).
+          BG="$RES/values/ic_launcher_background.xml"
+          if [ -f "$BG" ]; then
+            sed -i 's/#[0-9a-fA-F]\{3,8\}/#000000/g' "$BG"
+            echo "Adaptive background: $(cat "$BG")"
           fi
           echo "Launcher icons now in place:"
           ls -l "$RES"/mipmap-*/ic_launcher*.png
